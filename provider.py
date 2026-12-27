@@ -8,6 +8,22 @@ accessibility snapshot for organic results, and resolves Google's encrypted
 No API keys, no vendor account, no metasearch layer — one self-hosted
 container is the entire dependency.
 
+Concurrency & browser lifecycle (v1.1):
+- The camofox server starts the browser on demand, stops it shortly after the
+  last session goes idle, and restarts it (fresh identity) after ~30 min.
+  Every search can therefore land on a cold or freshly-restarted browser.
+- Each search uses a FRESH TAB (create → navigate → snapshot → delete) — a
+  persistent tab goes stale across browser restarts (the 410 "browser was
+  restarted" failure class).
+- An empty SERP or a tab lost mid-search retries once after a delay (covers
+  the cold-start window); a Google bot wall fails immediately (retrying a
+  wall just hammers it).
+- The server may fall back from Google to DuckDuckGo when Google rejects the
+  (fresh) browser identity — the navigate response says which engine served
+  the SERP, and both result formats are parsed (v1.2).
+- Searches serialize per process (thread lock): two concurrent searches must
+  not race the browser lifecycle or each other.
+
 Config keys::
 
     web:
@@ -25,11 +41,12 @@ import json
 import logging
 import random
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Optional
+from typing import Any
 
 from plugins.web._common import (
     BaseWebSearchProvider,
@@ -42,15 +59,20 @@ from plugins.web._common import (
 
 logger = logging.getLogger(__name__)
 
-# One persistent camofox session per provider instance; the server idle-recycles
-# it after 30 min and _ensure_tab() recreates it transparently.
+# One shared camofox session per provider (stable identity across searches);
+# tabs are per-search, session lifecycle is server-managed.
 _USER_ID = "hermes-websearch"
 _SESSION_KEY = "websearch"
 _MACRO = "@google_search"
 _SETTLE_SECONDS = 3.5  # SERP render budget measured against the local server
+_COLD_RETRY_DELAY = 6.0  # pause before retry 2 (browser cold/restart start-up)
+_RETRY_BACKOFF = 2.0  # pause after a lost-tab failure, before retry
 _GOOGLE_HOPS = 3  # goto chains are normally a single 302
 _FETCH_TIMEOUT = 15  # per-request timeout (s)
 _USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
+
+# Serialize searches within this process (threads) — see module docstring.
+_SEARCH_LOCK = threading.Lock()
 
 # Organic SERP blocks in the a11y snapshot:
 #   - link "Title" [eN]:
@@ -68,14 +90,19 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _parse_serp(snapshot: str) -> list[dict[str, str]]:
-    """Organic results from a camofox a11y snapshot.
+def _parse_serp(snapshot: str, engine: str = "google") -> list[dict[str, str]]:
+    """Organic results from a SERP a11y snapshot.
 
-    A block is organic iff it carries a ``cite:`` line and its href is one of
-    Google's encrypted redirect wrappers (``/goto?`` / ``/url?``) — that
-    filter drops internal SERP chrome (settings, privacy, terms) by
+    engine: "google" (goto/cite format) or "duckduckgo" (direct-URL format,
+    used when the camofox server fell back from Google).
+
+    A Google block is organic iff it carries a ``cite:`` line and its href is
+    one of Google's encrypted redirect wrappers (``/goto?`` / ``/url?``) —
+    that filter drops internal SERP chrome (settings, privacy, terms) by
     construction.
     """
+    if engine == "duckduckgo":
+        return _parse_serp_ddg(snapshot)
     results: list[dict[str, str]] = []
     for chunk in snapshot.split('- link "'):
         if not chunk:
@@ -91,6 +118,42 @@ def _parse_serp(snapshot: str) -> list[dict[str, str]]:
         # a11y ``text:`` lines are title/domain noise — description stays empty (honest output)
         results.append({"title": title, "url": href, "cite": cm.group(1).strip(), "description": ""})
     return results
+
+
+def _parse_serp_ddg(snapshot: str) -> list[dict[str, str]]:
+    """Organic results from a DuckDuckGo SERP a11y snapshot.
+
+    Each result is an ``article:`` block whose first external (non-DDG)
+    ``/url:`` is the real destination — no encrypted redirects to resolve.
+    The trailing ``text:`` line is a genuine snippet (unlike Google's).
+    """
+    rows: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for block in snapshot.split("- article:")[1:]:
+        url = None
+        for m in _URL_RE.finditer(block):
+            u = m.group(1)
+            if u.startswith("http") and "duckduckgo.com" not in u:
+                url = u
+                break
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        m = re.search(r'heading "(.*)" \[level=2\]', block)
+        if not m:
+            m = re.search(r'- link "(.*)" \[e\d+\]:\s*\n\s+- /url: ' + re.escape(url), block)
+        title = (m.group(1) if m else url)
+        title = re.sub(r"<[^>]*>?", "", title).strip() or url  # drop a11y markup, incl. truncated tags
+        snippet = ""
+        for m in re.finditer(r"^\s*- text:\s*(.+?)\s*$", block, re.M):
+            snippet = m.group(1)  # last text line = the result snippet
+        rows.append({
+            "title": title,
+            "url": url,
+            "cite": urllib.parse.urlsplit(url).netloc,
+            "description": snippet,
+        })
+    return rows
 
 
 def _resolve_url(href: str, cite: str) -> str:
@@ -133,9 +196,6 @@ class CamofoxSearchWebSearchProvider(BaseWebSearchProvider):
     EXTRACT = False  # extract stays on the crawl4ai provider
     KEYLESS = False
 
-    def __init__(self) -> None:
-        self._tab_id: Optional[str] = None
-
     # --- capability -------------------------------------------------------
     def supports_search(self) -> bool:
         return True
@@ -149,62 +209,81 @@ class CamofoxSearchWebSearchProvider(BaseWebSearchProvider):
         base_url = provider_env("CAMOFOX_URL").rstrip("/")
         if not base_url:
             return {"success": False, "error": "CAMOFOX_URL is not set"}
-        tab_id = self._ensure_tab(base_url)
-        self._navigate(base_url, tab_id, query)
-        time.sleep(_SETTLE_SECONDS + random.uniform(0.0, 1.0))
-        snapshot = str(self._get(base_url, f"/tabs/{tab_id}/snapshot").get("snapshot", ""))
-        low = snapshot.lower()
-        if "unusual traffic" in low or "detected unusual" in low or "not a robot" in low:
-            return {
-                "success": False,
-                "error": "Google bot wall (unusual traffic) — back off and retry later.",
-            }
-        raw = _parse_serp(snapshot)
-        if not raw:
-            return {
-                "success": False,
-                "error": "No organic results parsed — query returned nothing or the SERP layout changed.",
-            }
-        for row in raw:
-            row["url"] = _resolve_url(row["url"], row["cite"])
-        web_results = titled_rows(raw[:limit], "description")
-        logger.info("Camofox search '%s': %d results (limit %d)", query, len(web_results), limit)
-        return search_ok(web_results)
+        with _SEARCH_LOCK:
+            for attempt in (1, 2):
+                try:
+                    engine, snapshot = self._fetch_serp(base_url, query)
+                except RuntimeError as exc:
+                    if attempt == 1 and self._tab_lost(str(exc)):
+                        logger.info("camofox tab lost mid-search (browser restart) — retrying: %s", str(exc)[:120])
+                        time.sleep(_RETRY_BACKOFF)
+                        continue
+                    raise
+                low = snapshot.lower()
+                if "unusual traffic" in low or "detected unusual" in low or "not a robot" in low:
+                    return {"success": False, "error": "Google bot wall (unusual traffic) — back off and retry later."}
+                raw = _parse_serp(snapshot, engine)
+                if raw:
+                    for row in raw:
+                        row["url"] = _resolve_url(row["url"], row["cite"])  # no-op for direct URLs
+                    web_results = titled_rows(raw[:limit], "description")
+                    logger.info("Camofox search '%s': %d results via %s (limit %d)%s",
+                                query, len(web_results), engine, limit, " [retry]" if attempt == 2 else "")
+                    return search_ok(web_results)
+                if attempt == 1:
+                    logger.info("Camofox search '%s': empty SERP — retrying after %.0fs (browser cold start?)",
+                                query, _COLD_RETRY_DELAY)
+                    time.sleep(_COLD_RETRY_DELAY)
+                    continue
+                return {
+                    "success": False,
+                    "error": "No organic results parsed — query returned nothing or the SERP layout changed.",
+                }
+
+    @staticmethod
+    def _tab_lost(message: str) -> bool:
+        return "410" in message or "no longer exists" in message or "browser_restarted" in message
 
     # --- camofox REST helpers ----------------------------------------------
-    def _ensure_tab(self, base_url: str) -> str:
-        if self._tab_id:
-            return self._tab_id
-        data = self._request(base_url, "/tabs", {"userId": _USER_ID, "sessionKey": _SESSION_KEY}, method="POST")
-        self._tab_id = str(data.get("tabId") or "")
-        if not self._tab_id:
-            raise RuntimeError(f"camofox /tabs returned no tabId: {data!r}")
-        return self._tab_id
+    def _fetch_serp(self, base_url: str, query: str):
+        """One fresh tab per attempt: create → navigate → settle → snapshot → delete.
 
-    def _navigate(self, base_url: str, tab_id: str, query: str) -> None:
-        body = {"userId": _USER_ID, "macro": _MACRO, "query": query}
+        Returns (engine, snapshot): engine is the search engine the server
+        actually served (it may fall back from Google to DuckDuckGo).
+        """
+        tab_id = self._create_tab(base_url)
         try:
-            self._request(base_url, f"/tabs/{tab_id}/navigate", body, method="POST")
+            nav = self._request(base_url, f"/tabs/{tab_id}/navigate",
+                                {"userId": _USER_ID, "macro": _MACRO, "query": query}, method="POST")
+            if nav.get("fallbackFrom"):
+                logger.warning("camofox fell back from %s to %s (Google likely rejected the fresh identity)",
+                               nav.get("fallbackFrom"), nav.get("searchEngine"))
+            time.sleep(_SETTLE_SECONDS + random.uniform(0.0, 1.0))
+            data = self._request(base_url, f"/tabs/{tab_id}/snapshot?userId={_USER_ID}", None, method="GET")
+            return str(nav.get("searchEngine") or "google"), str(data.get("snapshot", ""))
+        finally:
+            self._delete_tab(base_url, tab_id)
+
+    def _create_tab(self, base_url: str) -> str:
+        data = self._request(base_url, "/tabs", {"userId": _USER_ID, "sessionKey": _SESSION_KEY}, method="POST")
+        tab_id = str(data.get("tabId") or "")
+        if not tab_id:
+            raise RuntimeError(f"camofox /tabs returned no tabId: {data!r}")
+        return tab_id
+
+    def _delete_tab(self, base_url: str, tab_id: str) -> None:
+        try:
+            self._request(base_url, f"/tabs/{tab_id}?userId={_USER_ID}", None, method="DELETE")
         except Exception:
-            # Stale tab — the server idle-recycled the session. Recreate once.
-            if self._tab_id == tab_id:
-                self._tab_id = None
-                fresh = self._ensure_tab(base_url)
-                self._request(base_url, f"/tabs/{fresh}/navigate", body, method="POST")
-            else:
-                raise
+            pass  # best effort — the server recycles tabs regardless
 
-    def _get(self, base_url: str, path: str) -> dict[str, Any]:
-        sep = "&" if "?" in path else "?"
-        return self._request(base_url, f"{path}{sep}userId={_USER_ID}", None, method="GET")
-
-    def _request(self, base_url: str, path: str, payload: Optional[dict[str, Any]], method: str) -> dict[str, Any]:
+    def _request(self, base_url: str, path: str, payload, method: str) -> dict[str, Any]:
         data = None if payload is None else json.dumps(payload).encode()
         req = urllib.request.Request(
             base_url + path,
             data=data,
             method=method,
-            headers={"Content-Type": "application/json", "User-Agent": "hermes-web-camofox-search/1.0"},
+            headers={"Content-Type": "application/json", "User-Agent": "hermes-web-camofox-search/1.2"},
         )
         try:
             with urllib.request.urlopen(req, timeout=60) as resp:

@@ -1,5 +1,5 @@
 name: web-camofox-search
-version: 1.0.0
+version: 1.2.0
 description: "Camofox web_search provider for Hermes — Google SERP via a self-hosted camofox-browser server, no API keys."
 author: Atomize Labs
 kind: backend
